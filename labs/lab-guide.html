@@ -391,7 +391,7 @@ $ python3 labs/avd/build.py        # writes labs/avd/intended/configs/*.cfg</cod
       <p>The lab is defined for containerlab, but nothing in it depends on containerlab. On EVE-NG you build the same nine nodes and twenty links by hand once, then use the same startup configs, AVD inputs, ANTA catalogs and fault script. Two choices to make first:</p>
       <ul>
         <li><strong>vEOS-lab (QEMU)</strong> works on every EVE-NG edition. It boots like a real switch (Aboot, <code>boot system</code>, reloads), so the Lab D1 upgrade and Aboot recovery tasks work for real, which cEOS cannot do. Each node needs about 2 GB of RAM (4 GB is more comfortable with EVPN) and 1 to 2 vCPUs, so plan for 20 to 36 GB for all nine. vEOS is the same EOS code built as a VM; anything that needs a switching ASIC (LANZ, TAP aggregation, hardware counters) is missing, but everything in software works, including MLAG, LLDP, ZTP, eAPI, Event Manager and event monitor (<a href="https://bookshelf.vitalsource.com/books/9781491952993/epubcfi/6/76%5B%3Bvnd.vst.idref%3Dchapter-idm45591785360776%5D!/4/2/2%5Bveos_idd0052%5D" target="_blank" rel="noopener">AW Ch 32 · vEOS</a>, p. 181).</li>
-        <li><strong>cEOS</strong> needs Docker node support in your EVE-NG edition (check your version's documentation). It uses much less RAM, keeps <code>Management0</code>, and matches the guide exactly.</li>
+        <li><strong>cEOS-lab (Docker)</strong> runs as a Docker node on EVE-NG Professional; 6.5.0-16 and later ship a cEOS node template, and 6.5.0-21 added cEOS interface mapping. It uses far less RAM (about 1 to 2 GB per node), boots in a minute or two, keeps <code>Management0</code>, and matches the guide exactly. It has no Aboot, no <code>.swi</code> upgrades and no real reloads. Steps: <a href="#setup-eveng-ceos">cEOS (Docker) in EVE-NG Pro</a>.</li>
       </ul>
       <ol class="tasks">
         <li><p>Install the vEOS image (64-bit combined image, so no separate Aboot ISO is needed), then fix permissions:</p>
@@ -418,6 +418,46 @@ $ python3 avd/build.py</code></pre></li>
         <li><p>First boot: vEOS starts in Zero Touch Provisioning. On each console, log in as <code>admin</code> with no password, run <code>zerotouch cancel</code> (the node reloads), then log in again, enter <code>configure</code>, paste that node's file from <code>labs/topology/startup/</code>, and <code>write memory</code>. After that you can reach every node over SSH and eAPI and never need the console again. Once you have built the <a href="#lab-d2-ztp">ZTP lab</a>, you can let the nodes fetch these files by ZTP instead.</p></li>
         <li><p>Check the links with <code>show lldp neighbors</code> on leaf1: you should see spine1, spine2, leaf2 and host1. If LLDP is empty, LACP and MLAG will also fail; EVE-NG's bridges normally pass these frames, so check your EVE-NG version notes.</p></li>
       </ol>
+      <h4 id="setup-eveng-ceos">cEOS (Docker) in EVE-NG Pro</h4>
+      <p>For EVE-NG Professional 6.5.0-27 and a cEOS-lab image such as 4.35.2F. The common recipe online (import the image, <code>dc create</code> a container with <code>--privileged</code> and the Arista environment variables, then <code>dc commit</code> it as <code>eve-ceos:privileged</code>) dates from 2023, before EVE-NG had a cEOS template. At that time EVE-NG started Docker nodes without the flags cEOS needs, and committing a pre-built container was the way to bake them in. Since 6.5.0-16, EVE-NG ships a cEOS template; EVE's template documentation shows it starting the container with <code>--privileged</code>, <code>MGMT_INTF=eth0</code> and <code>/sbin/init</code>, and names the ports <code>Management0</code>, <code>Ethernet1</code>, <code>Ethernet2</code> and so on. On 6.5.0-27, the template is the first thing to try. Keep the commit recipe as a fallback.</p>
+      <ol class="tasks">
+        <li><p>Download the image from arista.com (Software Downloads, cEOS-lab, the 64-bit <code>cEOS64-lab-4.35.2F.tar.xz</code> or the 32-bit <code>cEOS-lab-4.35.2F.tar.xz</code>). Copy the <strong>.tar.xz file itself</strong> to the EVE host over SCP (WinSCP works). Do not unpack it on Windows first; see the warning below.</p>
+          <pre class="cli"><code>PS C:\&gt; scp E:\cEOS64-lab-4.35.2F.tar.xz root@&lt;eve-ip&gt;:/root/</code></pre></li>
+        <li><p>On the EVE host, import it. On EVE-NG Pro, Docker is reached through the <code>dc</code> alias, not plain <code>docker</code>. Give the image a name that starts with <code>eve-</code>, which is the convention for custom images EVE-NG lists in the node dialog, and tag it with the version:</p>
+          <pre class="cli"><code>root@eve:~# dc import /root/cEOS64-lab-4.35.2F.tar.xz eve-ceos:4.35.2F
+root@eve:~# dc images | grep ceos</code></pre>
+          <p>Check the image name your EVE release expects in the cookbook (EVE-PE book, chapter 14, "Arista cEOS (Lab)" and "Custom docker name tags"). If the cEOS template does not list your image, retag it with <code>dc tag eve-ceos:4.35.2F &lt;expected-name&gt;</code>.</p></li>
+        <li><p>In the lab, add a node, choose the <strong>Arista cEOS</strong> template and your image. Give it 1 to 2 vCPUs and 2 GB of RAM (4 GB for spines and leaves running EVPN), and enough Ethernet ports: leaves need 6 (Ethernet1 to Ethernet6), spines 6, hosts and core1 2. The first port is <code>Management0</code>, the next is <code>Ethernet1</code>, which is the same numbering as containerlab, so the link table above and every config in this repo work unchanged, including <code>Management0</code>. Skip the vEOS <code>sed</code> step.</p></li>
+        <li><p>Start the node and open its console (Telnet). The template may ask you to press Enter before it starts <code>Cli</code>. Give it a minute or two to finish booting. With no startup config, cEOS can come up in Zero Touch Provisioning; if <code>show zerotouch</code> says it is active, run <code>zerotouch disable</code> once (it restarts EOS inside the container). Log in as <code>admin</code> (no password), paste the node's file from <code>labs/topology/startup/</code>, and <code>write memory</code>.</p>
+          <pre class="cli"><code>localhost# show version | include image
+localhost# show interfaces status
+localhost# show zerotouch</code></pre>
+          <p>Check that <code>Management0</code> exists and that the Ethernet ports match the links you drew.</p></li>
+        <li><p>Check the links with <code>show lldp neighbors</code> and an MLAG pair with <code>show mlag</code>, as for vEOS.</p></li>
+      </ol>
+      <details class="solution"><summary>Fallback · the commit recipe (if the template is missing or the node will not boot)</summary>
+        <p>This is the older method, and it still works on any EVE-NG Pro with Docker. You create a container once with Arista's documented settings, then save it as a new image, so EVE-NG starts every node with the right environment variables and start command. The variables come from Arista's cEOS-lab README. The recipe in the Reddit post leaves out <code>MGMT_INTF=eth0</code>; without it, cEOS does not tie <code>Management0</code> to EVE's first port.</p>
+        <pre class="cli"><code>root@eve:~# dc import /root/cEOS64-lab-4.35.2F.tar.xz ceos:4.35.2F
+root@eve:~# dc create --name=ceos-build --privileged \
+    -e INTFTYPE=eth -e ETBA=1 -e SKIP_ZEROTOUCH_BARRIER_IN_SYSDBINIT=1 \
+    -e CEOS=1 -e EOS_PLATFORM=ceoslab -e container=docker -e MGMT_INTF=eth0 \
+    -i -t ceos:4.35.2F /sbin/init \
+    systemd.setenv=INTFTYPE=eth systemd.setenv=ETBA=1 \
+    systemd.setenv=SKIP_ZEROTOUCH_BARRIER_IN_SYSDBINIT=1 systemd.setenv=CEOS=1 \
+    systemd.setenv=EOS_PLATFORM=ceoslab systemd.setenv=container=docker \
+    systemd.setenv=MGMT_INTF=eth0
+root@eve:~# dc start ceos-build
+root@eve:~# dc exec -it ceos-build Cli
+! wait for the prompt, check "show version", then leave with exit
+root@eve:~# dc stop ceos-build
+root@eve:~# dc commit ceos-build eve-ceos:privileged
+root@eve:~# dc rm ceos-build</code></pre>
+        <p>Then pick <code>eve-ceos:privileged</code> as the image of a Docker node. Older EVE-NG Pro releases ran a Docker node privileged only if its image name said so, which is where the <code>:privileged</code> tag comes from. Since 6.0.1 privileged Docker is a supported option, but keeping the tag does no harm. Do not run <code>Cli</code> commands that change the config before the commit, or every node will start with them.</p>
+      </details>
+      <aside class="note warn"><strong>Watch out.</strong> A folder full of <code>etc</code>, <code>usr</code>, <code>var</code> and so on is the unpacked root file system, not the image. Unpacking it on Windows (especially onto an NTFS or exFAT USB drive) loses Linux symlinks, owners and file permissions, so an image rebuilt from it may not boot or may fail in odd ways. Download the original <code>.tar.xz</code> again. If you really have nothing else, copy the folder to the EVE host as an archive made on Linux and import it from standard input, and expect to replace it later:
+        <pre class="cli"><code>root@eve:~# cd /root/cEOS-lab-4.35.2F
+root@eve:~# tar -cf - . | dc import - eve-ceos:4.35.2F</code></pre></aside>
+      <aside class="note real"><strong>Which one where.</strong> Use <strong>cEOS</strong> for the main nine-node fabric and everything in D2 to D7: it boots fast, needs far less RAM, and matches this guide. Keep one or two <strong>vEOS</strong> nodes for the work that needs a real boot loader and reloads: the <a href="#lab-d1-aboot">Aboot</a> and <a href="#lab-d1-upgrade-veos">image upgrade</a> drills, the <a href="#lab-d2-ztp">ZTP lab</a> (written for vEOS, where cancel and disable reload like hardware) and the <a href="#lab-d3-capture">capture lab</a>. Both kinds can sit in the same EVE-NG lab and link to each other; only the management interface name differs (<code>Management0</code> on cEOS, <code>Management1</code> on vEOS).</aside>
       <p>Everything else in the guide stays the same, with two swaps. Where a command uses <code>docker exec clab-l5dc-&lt;node&gt; Cli</code>, use SSH or the EVE-NG console. Run the fault script with <code>MODE=eapi labs/capstone/inject-faults.sh ...</code>. To reset a node, copy the AVD config over with <code>scp</code> and run <code>configure replace flash:target.cfg</code>, or wipe the node in EVE-NG and repeat the first-boot step. If the first <code>configure replace</code> to the AVD config says the routing protocol model change needs a reload, run <code>write memory</code> and <code>reload</code> once.</p>
       <h3>Reset or skip ahead</h3>
       <p>Two configs act as save points. The day-0 configs are in <code>labs/topology/startup/</code>. The finished EVPN fabric that AVD generates is in <code>labs/avd/intended/configs/</code>. Copy either onto a switch and replace the running config in one step.</p>
