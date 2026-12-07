@@ -393,8 +393,16 @@ $ python3 labs/avd/build.py        # writes labs/avd/intended/configs/*.cfg</cod
         <li><strong>vEOS-lab (QEMU)</strong> works on every EVE-NG edition. It boots like a real switch (Aboot, <code>boot system</code>, reloads), so the Lab D1 upgrade and Aboot recovery tasks work for real, which cEOS cannot do. Each node needs about 2 GB of RAM (4 GB is more comfortable with EVPN) and 1 to 2 vCPUs, so plan for 20 to 36 GB for all nine. vEOS is the same EOS code built as a VM; anything that needs a switching ASIC (LANZ, TAP aggregation, hardware counters) is missing, but everything in software works, including MLAG, LLDP, ZTP, eAPI, Event Manager and event monitor (<a href="https://bookshelf.vitalsource.com/books/9781491952993/epubcfi/6/76%5B%3Bvnd.vst.idref%3Dchapter-idm45591785360776%5D!/4/2/2%5Bveos_idd0052%5D" target="_blank" rel="noopener">AW Ch 32 · vEOS</a>, p. 181).</li>
         <li><strong>cEOS-lab (Docker)</strong> runs as a Docker node on EVE-NG Professional; 6.5.0-16 and later ship a cEOS node template, and 6.5.0-21 added cEOS interface mapping. It uses far less RAM (about 1 to 2 GB per node), boots in a minute or two, keeps <code>Management0</code>, and matches the guide exactly. It has no Aboot, no <code>.swi</code> upgrades and no real reloads. Steps: <a href="#setup-eveng-ceos">cEOS (Docker) in EVE-NG Pro</a>.</li>
       </ul>
+      <aside class="note" id="setup-mobaxterm"><strong>Moving files with MobaXterm.</strong> Every step in this guide that copies a file from your PC to the EVE-NG host or the Ubuntu server (or back) works the same way in MobaXterm:
+        <ol>
+          <li>Open an SSH session to the host (Session, SSH, the host's IP, <code>root</code> for EVE-NG or your user for the Ubuntu server) and log in.</li>
+          <li>The <strong>Sftp</strong> tab in the left sidebar opens on your home folder (<code>/root/</code> on EVE-NG). Type a path in the box at its top to go somewhere else, or tick "Follow terminal folder" so it tracks your <code>cd</code>.</li>
+          <li>Drag the file from Windows Explorer into the sidebar and wait for the transfer bar to finish. To copy a file back to the PC, right-click it in the sidebar and choose Download (or drag it out).</li>
+          <li>Check it arrived whole in the terminal: <code>ls -lh</code> to compare the size, or <code>sha512sum</code> against the value on the download page.</li>
+        </ol>
+        The sidebar logs in as the same user as the terminal, so on the Ubuntu server it can write to your home folder but not to <code>/var/www/html</code>; upload to home, then <code>sudo cp</code> it into place. Without MobaXterm, <code>scp</code> from PowerShell does the same job.</aside>
       <ol class="tasks">
-        <li><p>Install the vEOS image (64-bit combined image, so no separate Aboot ISO is needed), then fix permissions:</p>
+        <li><p>Upload the vEOS <code>.qcow2</code> to <code>/root/</code> on the EVE host with MobaXterm (<a href="#setup-mobaxterm">how</a>). Install it (64-bit combined image, so no separate Aboot ISO is needed), then fix permissions:</p>
           <pre class="cli"><code>root@eve:~# mkdir -p /opt/unetlab/addons/qemu/veos-4.34.2F
 root@eve:~# cp vEOS64-lab-4.34.2F.qcow2 /opt/unetlab/addons/qemu/veos-4.34.2F/hda.qcow2
 root@eve:~# /opt/unetlab/wrappers/unl_wrapper -a fixpermissions</code></pre>
@@ -421,8 +429,10 @@ $ python3 avd/build.py</code></pre></li>
       <h4 id="setup-eveng-ceos">cEOS (Docker) in EVE-NG Pro</h4>
       <p>For EVE-NG Professional 6.5.0-27 and a cEOS-lab image such as 4.35.2F. The common recipe online (import the image, <code>dc create</code> a container with <code>--privileged</code> and the Arista environment variables, then <code>dc commit</code> it as <code>eve-ceos:privileged</code>) dates from 2023, before EVE-NG had a cEOS template. At that time EVE-NG started Docker nodes without the flags cEOS needs, and committing a pre-built container was the way to bake them in. Since 6.5.0-16, EVE-NG ships a cEOS template; EVE's template documentation shows it starting the container with <code>--privileged</code>, <code>MGMT_INTF=eth0</code> and <code>/sbin/init</code>, and names the ports <code>Management0</code>, <code>Ethernet1</code>, <code>Ethernet2</code> and so on. On 6.5.0-27, the template is the first thing to try. Keep the commit recipe as a fallback.</p>
       <ol class="tasks">
-        <li><p>Download the image from arista.com (Software Downloads, cEOS-lab, the 64-bit <code>cEOS64-lab-4.35.2F.tar.xz</code> or the 32-bit <code>cEOS-lab-4.35.2F.tar.xz</code>). Copy the <strong>.tar.xz file itself</strong> to the EVE host over SCP (WinSCP works). Do not unpack it on Windows first; see the warning below.</p>
-          <pre class="cli"><code>PS C:\&gt; scp E:\cEOS64-lab-4.35.2F.tar.xz root@&lt;eve-ip&gt;:/root/</code></pre></li>
+        <li><p>Download the image from arista.com (Software Downloads, cEOS-lab, the 64-bit <code>cEOS64-lab-4.35.2F.tar.xz</code> or the 32-bit <code>cEOS-lab-4.35.2F.tar.xz</code>). Copy the <strong>.tar.xz file itself</strong> to the EVE host; do not unpack it on Windows first (see the warning below). In MobaXterm, open an SSH session to the EVE host as <code>root</code>, and drag the file from Explorer into the Sftp sidebar, which opens on <code>/root/</code> (<a href="#setup-mobaxterm">details</a>). When the transfer bar finishes, check the size in the terminal. The alternative from PowerShell is one line:</p>
+          <pre class="cli"><code>root@eve:~# ls -lh /root/cEOS64-lab-4.35.2F.tar.xz
+
+PS C:\&gt; scp E:\cEOS64-lab-4.35.2F.tar.xz root@&lt;eve-ip&gt;:/root/</code></pre></li>
         <li><p>On the EVE host, import it. On EVE-NG Pro, Docker is reached through the <code>dc</code> alias, not plain <code>docker</code>. Give the image a name that starts with <code>eve-</code>, which is the convention for custom images EVE-NG lists in the node dialog, and tag it with the version:</p>
           <pre class="cli"><code>root@eve:~# dc import /root/cEOS64-lab-4.35.2F.tar.xz eve-ceos:4.35.2F
 root@eve:~# dc images | grep ceos</code></pre>
@@ -1158,13 +1168,15 @@ host2(config)# no schedule cfg-backup</code></pre>
       </tbody>
     </table></div>
     <ol class="tasks">
-      <li><p>On the Ubuntu automation server, put an extension file in nginx's web root (a TerminAttr <code>.swix</code> from Arista Software Downloads is the realistic choice). On leaf1, copy it straight from the server into <code>extension:</code> over HTTP, install it, and read <code>show extensions</code> before and after the install.</p></li>
+      <li><p>On the Ubuntu automation server, put an extension file in nginx's web root (a TerminAttr <code>.swix</code> from Arista Software Downloads is the realistic choice). Download it on your PC, drag it into the MobaXterm Sftp sidebar of an SSH session to the server (it lands in your home folder; <a href="#setup-mobaxterm">how</a>), then <code>sudo cp</code> it into the web root. On leaf1, copy it straight from the server into <code>extension:</code> over HTTP, install it, and read <code>show extensions</code> before and after the install.</p></li>
       <li><p>Without updating boot-extensions, reload the node and check <code>show extensions</code> again. Then install it again, make it persistent, look at the boot-extensions file in EOS and in Bash, reload once more and check.</p></li>
       <li><p>Remove the extension completely: uninstall, delete the file, and leave boot-extensions in the state a careless engineer would. Read <code>show boot-extensions</code> and the file in Bash, and clean up the stale entry.</p></li>
     </ol>
     <details class="solution"><summary>Solution · fetch and install from the Ubuntu server</summary>
-      <pre class="cli"><code>$ sudo mkdir -p /var/www/html/swix
-$ sudo cp TerminAttr-1.35.0-1.swix /var/www/html/swix/
+      <pre class="cli"><code>! after dragging the file into MobaXterm's Sftp sidebar (home folder)
+! or from PowerShell: scp TerminAttr-1.35.0-1.swix &lt;user&gt;@172.100.100.5:~/
+$ sudo mkdir -p /var/www/html/swix
+$ sudo cp ~/TerminAttr-1.35.0-1.swix /var/www/html/swix/
 
 leaf1# show extensions
 leaf1# copy http://172.100.100.5/swix/TerminAttr-1.35.0-1.swix extension:
@@ -1361,7 +1373,7 @@ leaf2# write memory</code></pre>
     <aside class="note"><strong>Key ideas from the chapter.</strong> An upgrade is three steps: get the image onto the switch, tell the switch to boot it, reload (p. 51). <code>show version</code> gives the release; <code>show version detail</code> adds every installed package with its version and the firmware components such as Aboot, which is mostly useful to TAC (p. 51). The letter in the release name shows its life-cycle stage: F for a feature release, M for a maintenance release (p. 51). <code>dir ?</code> lists the file systems, including <code>drive:</code> on SSD models and <code>usb1:</code> when a USB stick is inserted (p. 51). EOS does not boot the first image it finds; <code>boot system</code> chooses it (p. 51). That command does not change running-config: it writes <code>SWI=</code> in <code>flash:boot-config</code>, which is why <code>show running-config | include boot</code> shows it as a comment and why <code>reload</code> does not ask you to save after it (pp. 51-52). <code>show boot</code> reads boot-config (p. 52). Without boot-config, Aboot has no image to load and stops at its prompt; current EOS warns you at <code>reload</code> instead (p. 52). Some upgrades also update FPGA firmware, which adds minutes and sometimes extra reboots; do not power off during it (p. 52).</aside>
     <ol class="tasks">
       <li><p>On the vEOS node, record <code>show version</code> and <code>show version detail</code> (just the first page and the components at the end), <code>dir ?</code>, <code>dir flash:</code>, <code>show boot</code> and <code>show running-config | include boot</code>. Explain why the boot line is a comment.</p></li>
-      <li><p>Put the second <code>.swi</code> on the Ubuntu automation server's web root. Copy it to flash over HTTP, check free space first, and verify its checksum against the value on Arista's download page.</p></li>
+      <li><p>Put the second <code>.swi</code> on the Ubuntu automation server's web root (upload it to your home folder with MobaXterm's Sftp sidebar, then <code>sudo cp</code>; <a href="#setup-mobaxterm">how</a>). Copy it to flash over HTTP, check free space first, and verify its checksum against the value on Arista's download page.</p></li>
       <li><p>Point the next boot at the new image and check <code>show boot</code> and <code>dir flash:</code> (look at boot-config's time stamp). Reload, and note whether EOS asks you to save. After the reload, confirm the new release.</p></li>
       <li><p>Go back to the original release the same way. Keep both images on flash when you are done.</p></li>
     </ol>
@@ -1377,8 +1389,10 @@ ztp1# show running-config | include boot</code></pre>
       <p>Representative output. The line begins with <code>!</code> because it is not running-config; EOS only shows what boot-config says (pp. 51-52). On a hardware switch, <code>show inventory</code> tells you whether an SSD is fitted (and so whether <code>drive:</code> exists), and the model name itself encodes airflow, memory and port types (p. 51). The packages in <code>show version detail</code> are the RPMs that make up EOS, the same format that <a href="#lab-d1-extensions">extensions</a> use.</p>
     </details>
     <details class="solution"><summary>Solution · copy, verify, boot system, reload</summary>
-      <pre class="cli"><code>$ sudo mkdir -p /var/www/html/images
-$ sudo cp vEOS-lab-4.35.0F.swi /var/www/html/images/
+      <pre class="cli"><code>! after dragging the file into MobaXterm's Sftp sidebar (home folder)
+! or from PowerShell: scp vEOS-lab-4.35.0F.swi &lt;user&gt;@172.100.100.5:~/
+$ sudo mkdir -p /var/www/html/images
+$ sudo cp ~/vEOS-lab-4.35.0F.swi /var/www/html/images/
 $ sha512sum /var/www/html/images/vEOS-lab-4.35.0F.swi
 
 ztp1# dir flash: | include bytes
@@ -2891,7 +2905,7 @@ tapagg# show tap aggregation groups</code></pre>
 capZ# tcpdump interface Ethernet2 filter icmp packet-count 10
 capZ# tcpdump interface Management1 file flash:z2.pcap packet-count 50
 capZ# dir flash: | include pcap</code></pre>
-      <p>Linux names follow the CLI short names in lowercase (p. 133). <code>-c</code> limits the count, <code>-n</code> skips name lookups, <code>-X</code> adds a hex and ASCII dump (p. 134). On vEOS without <code>sudo</code> you may get a permission error; the EOS <code>tcpdump</code> command needs no <code>sudo</code>. A file written with <code>-w</code> or <code>file</code> is pcap, so read it with <code>tcpdump -r</code> or copy it off the box to Wireshark (<code>scp</code> from the Ubuntu server) (p. 134).</p>
+      <p>Linux names follow the CLI short names in lowercase (p. 133). <code>-c</code> limits the count, <code>-n</code> skips name lookups, <code>-X</code> adds a hex and ASCII dump (p. 134). On vEOS without <code>sudo</code> you may get a permission error; the EOS <code>tcpdump</code> command needs no <code>sudo</code>. A file written with <code>-w</code> or <code>file</code> is pcap, so read it with <code>tcpdump -r</code> or copy it off the box to Wireshark (p. 134). The easy route: on the switch, <code>bash scp /mnt/flash/vxlan.pcap &lt;user&gt;@172.100.100.5:~/</code>, then in MobaXterm's SSH session to the Ubuntu server right-click the file in the Sftp sidebar and Download it to your PC (<a href="#setup-mobaxterm">how</a>).</p>
     </details>
     <details class="solution"><summary>Solution · transit traffic vs traffic to the switch</summary>
       <pre class="cli"><code>capA# bash ping -I 11.0.0.11 12.0.0.12
@@ -3060,7 +3074,8 @@ leaf1# bash sudo tcpdump -ni et1 -c 5 tcp port 179
 ! in cEOS the kernel device may be named eth1 instead of et1: bash ip link | grep -E 'et|eth'
 leaf1# bash sudo tcpdump -ni et1 -c 6 udp port 4789 -vv
 leaf1# bash sudo tcpdump -ni et1 udp port 4789 -w /mnt/flash/vxlan.pcap -c 50
-! copy the pcap off the box and open it in Wireshark
+! copy the pcap to the Ubuntu server, then Download it from MobaXterm's Sftp sidebar
+leaf1# bash scp /mnt/flash/vxlan.pcap &lt;user&gt;@172.100.100.5:~/
 
 host1# bash which iperf3
 host1# ping vrf H10 10.10.10.102 size 1400 df-bit repeat 5
