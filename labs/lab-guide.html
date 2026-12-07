@@ -434,12 +434,15 @@ $ python3 avd/build.py</code></pre></li>
 root@eve:~# df -h /          ! the import needs several GB free; delete the file after importing
 
 PS C:\&gt; scp E:\cEOS64-lab-4.35.2F.tar.xz root@&lt;eve-ip&gt;:/root/</code></pre></li>
-        <li><p>On the EVE host, import it. On EVE-NG Pro, Docker is reached through the <code>dc</code> alias, not plain <code>docker</code>. Give the image a name that starts with <code>eve-</code>, which is the convention for custom images EVE-NG lists in the node dialog, and tag it with the version. Use the exact file name you uploaded; <code>.tar</code> and <code>.tar.xz</code> both work:</p>
-          <pre class="cli"><code>root@eve:~# dc import /root/cEOS64-lab-4.35.2F.tar.xz eve-ceos:4.35.2F
-! or, for the uncompressed 32-bit file
-root@eve:~# dc import /root/cEOS-lab-4.35.2F.tar eve-ceos:4.35.2F
-root@eve:~# dc images | grep ceos
-root@eve:~# rm /root/cEOS-lab-4.35.2F.tar     ! once the image is listed</code></pre>
+        <li><p>On the EVE host, import it. On EVE-NG Pro, Docker is reached through the <code>dc</code> alias, not plain <code>docker</code>. Give the image a name that starts with <code>eve-</code>, which is the convention for custom images EVE-NG lists in the node dialog, and tag it with the version.</p>
+          <p>There is <strong>no folder to create</strong>. QEMU images such as vEOS live as files under <code>/opt/unetlab/addons/qemu/&lt;name&gt;/</code>, but a Docker image does not live in a folder you manage: <code>dc import</code> unpacks the file into Docker's own image store, and EVE-NG's node dialog lists whatever <code>dc images</code> shows. Run everything from <code>/root</code>, where the file was uploaded. The import fails with "no such file or directory" if the name you type does not match the file exactly (<code>cEOS-lab</code> and <code>cEOS64-lab</code>, <code>.tar</code> and <code>.tar.xz</code> are different files), so list it first and paste its name. Paste these lines into the EVE host's SSH session; set <code>FILE</code> to the name <code>ls</code> printed:</p>
+          <pre class="cli"><code>cd /root
+ls -lh /root/*.tar*
+FILE=/root/cEOS-lab-4.35.2F.tar
+df -h /
+dc import $FILE eve-ceos:4.35.2F
+dc images | grep ceos</code></pre>
+          <p><code>dc images</code> should print a line with <code>eve-ceos</code>, tag <code>4.35.2F</code> and a size of a couple of GB. Then free the space: <code>rm $FILE</code>.</p>
           <p>Check the image name your EVE release expects in the cookbook (EVE-PE book, chapter 14, "Arista cEOS (Lab)" and "Custom docker name tags"). If the cEOS template does not list your image, retag it with <code>dc tag eve-ceos:4.35.2F &lt;expected-name&gt;</code>.</p></li>
         <li><p>In the lab, add a node, choose the <strong>Arista cEOS</strong> template and your image. Give it 1 to 2 vCPUs and 2 GB of RAM (4 GB for spines and leaves running EVPN), and enough Ethernet ports: leaves need 6 (Ethernet1 to Ethernet6), spines 6, hosts and core1 2. The first port is <code>Management0</code>, the next is <code>Ethernet1</code>, which is the same numbering as containerlab, so the link table above and every config in this repo work unchanged, including <code>Management0</code>. Skip the vEOS <code>sed</code> step.</p></li>
         <li><p>Start the node and open its console (Telnet). The template may ask you to press Enter before it starts <code>Cli</code>. Give it a minute or two to finish booting. With no startup config, cEOS can come up in Zero Touch Provisioning; if <code>show zerotouch</code> says it is active, run <code>zerotouch disable</code> once (it restarts EOS inside the container). Log in as <code>admin</code> (no password), paste the node's file from <code>labs/topology/startup/</code>, and <code>write memory</code>.</p>
@@ -451,22 +454,27 @@ localhost# show zerotouch</code></pre>
       </ol>
       <details class="solution"><summary>Fallback · the commit recipe (if the template is missing or the node will not boot)</summary>
         <p>This is the older method, and it still works on any EVE-NG Pro with Docker. You create a container once with Arista's documented settings, then save it as a new image, so EVE-NG starts every node with the right environment variables and start command. The variables come from Arista's cEOS-lab README. The recipe in the Reddit post leaves out <code>MGMT_INTF=eth0</code>; without it, cEOS does not tie <code>Management0</code> to EVE's first port.</p>
-        <pre class="cli"><code>root@eve:~# dc import /root/cEOS64-lab-4.35.2F.tar.xz ceos:4.35.2F
-root@eve:~# dc create --name=ceos-build --privileged \
-    -e INTFTYPE=eth -e ETBA=1 -e SKIP_ZEROTOUCH_BARRIER_IN_SYSDBINIT=1 \
-    -e CEOS=1 -e EOS_PLATFORM=ceoslab -e container=docker -e MGMT_INTF=eth0 \
-    -i -t ceos:4.35.2F /sbin/init \
-    systemd.setenv=INTFTYPE=eth systemd.setenv=ETBA=1 \
-    systemd.setenv=SKIP_ZEROTOUCH_BARRIER_IN_SYSDBINIT=1 systemd.setenv=CEOS=1 \
-    systemd.setenv=EOS_PLATFORM=ceoslab systemd.setenv=container=docker \
-    systemd.setenv=MGMT_INTF=eth0
-root@eve:~# dc start ceos-build
-root@eve:~# dc exec -it ceos-build Cli
-! wait for the prompt, check "show version", then leave with exit
-root@eve:~# dc stop ceos-build
-root@eve:~# dc commit ceos-build eve-ceos:privileged
-root@eve:~# dc rm ceos-build</code></pre>
-        <p>Then pick <code>eve-ceos:privileged</code> as the image of a Docker node. Older EVE-NG Pro releases ran a Docker node privileged only if its image name said so, which is where the <code>:privileged</code> tag comes from. Since 6.0.1 privileged Docker is a supported option, but keeping the tag does no harm. Do not run <code>Cli</code> commands that change the config before the commit, or every node will start with them.</p>
+        <p>Copy and paste each block into the EVE host's SSH session as <code>root</code>. It assumes the import above already created <code>eve-ceos:4.35.2F</code>.</p>
+        <p>1. Create the build container (one command; the backslashes continue it across lines):</p>
+        <pre class="cli"><code>dc create --name=ceos-build --privileged \
+  -e INTFTYPE=eth -e ETBA=1 -e SKIP_ZEROTOUCH_BARRIER_IN_SYSDBINIT=1 \
+  -e CEOS=1 -e EOS_PLATFORM=ceoslab -e container=docker -e MGMT_INTF=eth0 \
+  -i -t eve-ceos:4.35.2F /sbin/init \
+  systemd.setenv=INTFTYPE=eth systemd.setenv=ETBA=1 \
+  systemd.setenv=SKIP_ZEROTOUCH_BARRIER_IN_SYSDBINIT=1 systemd.setenv=CEOS=1 \
+  systemd.setenv=EOS_PLATFORM=ceoslab systemd.setenv=container=docker \
+  systemd.setenv=MGMT_INTF=eth0</code></pre>
+        <p>2. Start it and check it is running:</p>
+        <pre class="cli"><code>dc start ceos-build
+dc ps --filter name=ceos-build</code></pre>
+        <p>3. Wait about two minutes, then open the EOS CLI inside it. If you get an error or no prompt, wait another minute and run it again. At the prompt run <code>show version</code>, then <code>exit</code>:</p>
+        <pre class="cli"><code>dc exec -it ceos-build Cli</code></pre>
+        <p>4. Stop it, save it as the image EVE-NG will use, remove the build container, and check:</p>
+        <pre class="cli"><code>dc stop ceos-build
+dc commit ceos-build eve-ceos:privileged
+dc rm ceos-build
+dc images | grep ceos</code></pre>
+        <p>5. In the EVE-NG web UI, open your lab, right-click the canvas, Node, and choose the Docker template (the Arista cEOS template if it lists the image, otherwise the generic Docker one). In the Image drop-down pick <code>eve-ceos:privileged</code>, set the RAM, CPUs and number of Ethernet ports as in step 3 above, then Save. If the drop-down does not show it, reload the browser page. Older EVE-NG Pro releases ran a Docker node privileged only if its image name said so, which is where the <code>:privileged</code> tag comes from. Older EVE-NG Pro releases ran a Docker node privileged only if its image name said so, which is where the <code>:privileged</code> tag comes from. Since 6.0.1 privileged Docker is a supported option, but keeping the tag does no harm. Do not run <code>Cli</code> commands that change the config before the commit, or every node will start with them.</p>
       </details>
       <aside class="note warn"><strong>Watch out.</strong> A folder full of <code>etc</code>, <code>usr</code>, <code>var</code> and so on is the unpacked root file system, not the image. Unpacking it on Windows (especially onto an NTFS or exFAT USB drive) loses Linux symlinks, owners and file permissions, so an image rebuilt from it may not boot or may fail in odd ways. Download the original <code>.tar.xz</code> again. If you really have nothing else, copy the folder to the EVE host as an archive made on Linux and import it from standard input, and expect to replace it later:
         <pre class="cli"><code>root@eve:~# cd /root/cEOS-lab-4.35.2F
