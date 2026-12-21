@@ -1,0 +1,115 @@
+---
+# Assess the running EVE-NG fabric against the AVD intended configs. READ-ONLY.
+#
+# For every switch it opens an EOS config session, loads the intended config with
+# "rollback clean-config" (a full config replace), reads "show session-config diffs",
+# then ABORTS the session. Nothing is committed. What you get is exactly what
+# replace.yml / deploy.yml would change on that switch.
+#
+# Run from labs/avd on the Ubuntu automation server:
+#   ansible-playbook -i inventory.yml playbooks/assess-config.yml
+#   ansible-playbook -i inventory.yml playbooks/assess-config.yml --limit leaf1,leaf2
+#   ansible-playbook -i inventory.yml playbooks/assess-config.yml -e config_dir=../snapshots/d5-done
+#
+# Output: labs/avd/reports/assess-<run_id>/
+#   <host>.running.cfg   the live running-config
+#   <host>.diff          what a config replace would change (- live only, + intended only)
+#   SUMMARY.txt          one line per switch: IN SYNC or DRIFT (+adds / -removes)
+
+- name: Pick a run id
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Timestamp for this run
+      ansible.builtin.set_fact:
+        run_id: "{{ lookup('ansible.builtin.pipe', 'date +%Y%m%d-%H%M%S') }}"
+
+- name: Assess running config against intended config
+  hosts: L5DC_FABRIC
+  gather_facts: false
+  vars:
+    config_dir: "{{ playbook_dir }}/../intended/configs"
+    report_dir: "{{ playbook_dir }}/../reports/assess-{{ hostvars['localhost'].run_id }}"
+  tasks:
+    - name: Find the intended config (<host>.cfg or <host>.cfg.j2)
+      ansible.builtin.set_fact:
+        src_file: "{{ lookup('ansible.builtin.first_found', candidates, errors='ignore') }}"
+      vars:
+        candidates:
+          - "{{ config_dir }}/{{ inventory_hostname }}.cfg"
+          - "{{ config_dir }}/{{ inventory_hostname }}.cfg.j2"
+
+    - name: Fail early if there is no intended config for this switch
+      ansible.builtin.assert:
+        that: src_file | length > 0
+        fail_msg: "No {{ inventory_hostname }}.cfg or .cfg.j2 in {{ config_dir }}"
+        quiet: true
+
+    - name: Reachability and version (eAPI)
+      arista.eos.eos_command:
+        commands:
+          - command: show version
+            output: json
+      register: ver
+
+    - name: Grab the running-config
+      arista.eos.eos_command:
+        commands: show running-config
+      register: running
+
+    - name: Create the report folder
+      ansible.builtin.file:
+        path: "{{ report_dir }}"
+        state: directory
+        mode: "0755"
+      delegate_to: localhost
+      run_once: true
+
+    - name: Save the running-config
+      ansible.builtin.copy:
+        content: "{{ running.stdout[0] }}\n"
+        dest: "{{ report_dir }}/{{ inventory_hostname }}.running.cfg"
+        mode: "0644"
+      delegate_to: localhost
+
+    - name: Dry-run a full config replace in an EOS config session (aborted, never committed)
+      arista.eos.eos_config:
+        src: "{{ src_file }}"
+        replace: config
+        diff_against: session
+      check_mode: true
+      diff: true
+      register: dryrun
+
+    - name: Save the diff
+      ansible.builtin.copy:
+        content: "{{ (dryrun.diff.prepared | default('')) if dryrun.changed else '' }}\n"
+        dest: "{{ report_dir }}/{{ inventory_hostname }}.diff"
+        mode: "0644"
+      delegate_to: localhost
+
+    - name: Count added and removed lines
+      ansible.builtin.set_fact:
+        drift_add: "{{ diff_lines | select('match', '^\\+[^+]') | list | length }}"
+        drift_del: "{{ diff_lines | select('match', '^-[^-]') | list | length }}"
+        eos_version: "{{ ver.stdout[0].version }}"
+      vars:
+        diff_lines: "{{ ((dryrun.diff.prepared | default('')) if dryrun.changed else '').splitlines() }}"
+
+    - name: Write the summary
+      ansible.builtin.copy:
+        dest: "{{ report_dir }}/SUMMARY.txt"
+        mode: "0644"
+        content: |
+          Config assessment {{ hostvars['localhost'].run_id }}
+          Intended source: {{ config_dir }}
+          {% for h in ansible_play_hosts | sort %}
+          {{ '%-8s' | format(h) }} EOS {{ '%-10s' | format(hostvars[h].eos_version) }} {{ 'IN SYNC' if hostvars[h].drift_add | int + hostvars[h].drift_del | int == 0 else 'DRIFT  +' ~ hostvars[h].drift_add ~ ' / -' ~ hostvars[h].drift_del ~ ' lines  (see ' ~ h ~ '.diff)' }}
+          {% endfor %}
+      delegate_to: localhost
+      run_once: true
+
+    - name: Show the summary
+      ansible.builtin.debug:
+        msg: "{{ lookup('ansible.builtin.file', report_dir ~ '/SUMMARY.txt').splitlines() }}"
+      run_once: true

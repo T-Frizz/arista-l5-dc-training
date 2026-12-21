@@ -1,0 +1,25 @@
+{# Rebuilds EOS CLI from the eAPI "show running-config" JSON tree (keep_cmds).
+   Each block is {"cmds": {child: block-or-null}}. Indent is 3 spaces per level. #}
+{% macro render(cmds, depth) -%}
+{% for line, sub in cmds.items() %}
+{{ '   ' * depth }}{{ line }}
+{% if sub and sub.cmds %}
+{{ render(sub.cmds, depth + 1) }}
+{%- endif %}
+{% endfor %}
+{%- endmacro %}
+! Management-only config for {{ inventory_hostname }}, rendered by reset.yml
+! Management VRF: {{ mgmt_vrf }}
+!
+{# VRF definitions first, so "vrf X" under the Management interface has something to point at #}
+{% set vrf_first = keep_cmds | dict2items | selectattr('key', 'match', 'vrf instance ') | list %}
+{% set the_rest = keep_cmds | dict2items | rejectattr('key', 'match', 'vrf instance ') | list %}
+{% for item in vrf_first + the_rest %}
+{% set line, sub = item.key, item.value %}
+{{ line }}
+{% if sub and sub.cmds %}
+{{ render(sub.cmds, 1) }}
+{%- endif %}
+!
+{% endfor %}
+end

@@ -1,0 +1,145 @@
+---
+# Assess the live fabric's STATE against the AVD design. READ-ONLY.
+# Three checks that matter most on a hand-cabled EVE-NG lab:
+#   1. Cabling: every link AVD expects (structured_configs ethernet_interfaces metadata peer /
+#      peer_interface) is seen by LLDP on the right port, to the right neighbor port.
+#   2. BGP: every neighbor in the AVD design (underlay, EVPN overlay, MLAG iBGP, VRFs)
+#      is Established.
+#   3. MLAG (leaves): state active, peer connected, peer-link up.
+# For the full test suite run playbooks/validate.yml (ANTA catalogs from AVD).
+#
+#   ansible-playbook -i inventory.yml playbooks/assess-state.yml
+#   ansible-playbook -i inventory.yml playbooks/assess-state.yml --limit L5DC_LEAVES
+#   ansible-playbook -i inventory.yml playbooks/assess-state.yml -e checks=cabling   # cabling only, for a fresh EVE-NG build
+#
+# Output: labs/avd/reports/state-<run_id>/SUMMARY.txt
+
+- name: Pick a run id
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Timestamp for this run
+      ansible.builtin.set_fact:
+        run_id: "{{ lookup('ansible.builtin.pipe', 'date +%Y%m%d-%H%M%S') }}"
+
+- name: Assess live state against the AVD design
+  hosts: L5DC_FABRIC
+  gather_facts: false
+  vars:
+    checks: cabling,bgp,mlag
+    sc_dir: "{{ playbook_dir }}/../intended/structured_configs"
+    report_dir: "{{ playbook_dir }}/../reports/state-{{ hostvars['localhost'].run_id }}"
+  tasks:
+    - name: Load this switch's AVD structured config
+      ansible.builtin.include_vars:
+        file: "{{ sc_dir }}/{{ inventory_hostname }}.yml"
+        name: sc
+
+    - name: Collect state over eAPI (JSON)
+      arista.eos.eos_command:
+        commands:
+          - {command: show lldp neighbors, output: json}
+          - {command: show ip bgp summary vrf all, output: json}
+          - {command: show bgp evpn summary, output: json}
+          - {command: show mlag, output: json}
+      register: st
+      failed_when: false
+
+    - name: Cabling check (LLDP vs AVD peer / peer_interface)
+      ansible.builtin.set_fact:
+        cabling_results: >-
+          {%- set out = [] -%}
+          {%- set nbrs = (st.stdout[0] | default({})).lldpNeighbors | default([]) -%}
+          {%- for e in sc.ethernet_interfaces | default([]) -%}
+            {#- AVD 5+ keeps peer data under metadata; older releases had it at the top level -#}
+            {%- set m = e.metadata | default(e) -%}
+            {%- if m.peer is defined and m.peer_interface is defined -%}
+            {%- set i = {'name': e.name, 'peer': m.peer, 'peer_interface': m.peer_interface} -%}
+            {%- set seen = nbrs | selectattr('port', 'equalto', i.name) | list -%}
+            {%- set ok = seen | selectattr('neighborDevice', 'match', i.peer ~ '(\\.|$)') | selectattr('neighborPort', 'equalto', i.peer_interface) | list -%}
+            {%- if ok -%}
+              {%- set _ = out.append('PASS cabling ' ~ i.name ~ ' -> ' ~ i.peer ~ ' ' ~ i.peer_interface) -%}
+            {%- elif seen -%}
+              {%- set _ = out.append('FAIL cabling ' ~ i.name ~ ' expected ' ~ i.peer ~ ' ' ~ i.peer_interface ~ ', LLDP sees ' ~ seen[0].neighborDevice ~ ' ' ~ seen[0].neighborPort) -%}
+            {%- else -%}
+              {%- set _ = out.append('FAIL cabling ' ~ i.name ~ ' expected ' ~ i.peer ~ ' ' ~ i.peer_interface ~ ', no LLDP neighbor') -%}
+            {%- endif -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ out }}
+      when: "'cabling' in checks"
+
+    - name: BGP check (every designed neighbor Established)
+      ansible.builtin.set_fact:
+        bgp_results: >-
+          {%- set out = [] -%}
+          {%- set live = {} -%}
+          {%- for src in [st.stdout[1] | default({}), st.stdout[2] | default({})] -%}
+            {%- for vrf, v in (src.vrfs | default({})).items() -%}
+              {%- for ip, p in (v.peers | default({})).items() -%}
+                {%- if live.get(vrf ~ '|' ~ ip) != 'Established' -%}
+                  {%- set _ = live.update({vrf ~ '|' ~ ip: p.peerState | default('?')}) -%}
+                {%- endif -%}
+              {%- endfor -%}
+            {%- endfor -%}
+          {%- endfor -%}
+          {%- set rb = sc.router_bgp | default({}) -%}
+          {%- set want = [] -%}
+          {%- for n in rb.neighbors | default([]) -%}
+            {%- set _ = want.append(['default', n.ip_address, n.description | default(n.peer_group | default(''))]) -%}
+          {%- endfor -%}
+          {%- for v in rb.vrfs | default([]) -%}
+            {%- for n in v.neighbors | default([]) -%}
+              {%- set _ = want.append([v.name, n.ip_address, n.description | default(n.peer_group | default(''))]) -%}
+            {%- endfor -%}
+          {%- endfor -%}
+          {%- for vrf, ip, desc in want -%}
+            {%- set state = live.get(vrf ~ '|' ~ ip, 'not seen') -%}
+            {%- set _ = out.append(('PASS' if state == 'Established' else 'FAIL') ~ ' bgp vrf ' ~ vrf ~ ' ' ~ ip ~ ' (' ~ desc ~ ') ' ~ state) -%}
+          {%- endfor -%}
+          {{ out }}
+      when: "'bgp' in checks"
+
+    - name: MLAG check (leaves)
+      ansible.builtin.set_fact:
+        mlag_results: >-
+          {%- set m = st.stdout[3] | default({}) -%}
+          {%- set ok = m.state | default('') == 'active' and m.negStatus | default('') == 'connected' and m.peerLinkStatus | default('') == 'up' -%}
+          {{ [('PASS' if ok else 'FAIL') ~ ' mlag domain ' ~ sc.mlag_configuration.domain_id ~ ': state ' ~ m.state | default('?')
+              ~ ', negotiation ' ~ m.negStatus | default('?') ~ ', peer-link ' ~ m.peerLinkStatus | default('?')] }}
+      when:
+        - "'mlag' in checks"
+        - sc.mlag_configuration is defined
+
+    - name: Collect this switch's results
+      ansible.builtin.set_fact:
+        all_results: "{{ cabling_results | default([]) + bgp_results | default([]) + mlag_results | default([]) }}"
+
+    - name: Create the report folder
+      ansible.builtin.file:
+        path: "{{ report_dir }}"
+        state: directory
+        mode: "0755"
+      delegate_to: localhost
+      run_once: true
+
+    - name: Write the summary
+      ansible.builtin.copy:
+        dest: "{{ report_dir }}/SUMMARY.txt"
+        mode: "0644"
+        content: |
+          State assessment {{ hostvars['localhost'].run_id }} (checks: {{ checks }})
+          {% for h in ansible_play_hosts | sort %}
+          {% set r = hostvars[h].all_results %}
+
+          == {{ h }}: {{ r | select('match', 'PASS') | list | length }} pass, {{ r | select('match', 'FAIL') | list | length }} fail
+          {% for line in r | sort %}
+             {{ line }}
+          {% endfor %}
+          {% endfor %}
+      delegate_to: localhost
+      run_once: true
+
+    - name: Show failures (full list in the report)
+      ansible.builtin.debug:
+        msg: "{{ all_results | select('match', 'FAIL') | list or ['all checks passed'] }}"

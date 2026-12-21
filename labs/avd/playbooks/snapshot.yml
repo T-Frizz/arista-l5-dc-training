@@ -1,0 +1,83 @@
+---
+# Save the running-config and a set of state outputs from every switch. READ-ONLY.
+# Use it before a reset or a lab, and to save a finished lab so you can go back to it
+# later with replace.yml -e config_dir=../snapshots/<name>.
+#
+#   ansible-playbook -i inventory.yml playbooks/snapshot.yml                      # name = timestamp
+#   ansible-playbook -i inventory.yml playbooks/snapshot.yml -e snap_name=d5-done
+#   ansible-playbook -i inventory.yml playbooks/snapshot.yml --limit L5DC_SPINES
+#
+# Output: labs/avd/snapshots/<snap_name>/<host>.cfg and <host>.state.txt
+
+- name: Pick a snapshot name
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Default the name to a timestamp
+      ansible.builtin.set_fact:
+        snap: "{{ snap_name | default(lookup('ansible.builtin.pipe', 'date +%Y%m%d-%H%M%S')) }}"
+
+- name: Snapshot the fabric
+  hosts: L5DC_FABRIC
+  gather_facts: false
+  vars:
+    snap_dir: "{{ playbook_dir }}/../snapshots/{{ hostvars['localhost'].snap }}"
+    state_commands:
+      - show version
+      - show interfaces status
+      - show lldp neighbors
+      - show ip interface brief
+      - show mlag
+      - show port-channel summary
+      - show ip bgp summary vrf all
+      - show bgp evpn summary
+      - show interfaces vxlan 1
+      - show vxlan vtep
+      - show vxlan address-table
+      - show ip route vrf all
+      - show mac address-table
+      - show spanning-tree
+  tasks:
+    - name: Create the snapshot folder
+      ansible.builtin.file:
+        path: "{{ snap_dir }}"
+        state: directory
+        mode: "0755"
+      delegate_to: localhost
+      run_once: true
+
+    - name: Running-config
+      arista.eos.eos_command:
+        commands: show running-config
+      register: running
+
+    - name: State outputs (a command that does not apply, such as show mlag on a spine, just prints its error)
+      arista.eos.eos_command:
+        commands: "{{ item }}"
+      loop: "{{ state_commands }}"
+      register: state
+      failed_when: false
+
+    - name: Save the running-config (replace.yml can push it back)
+      ansible.builtin.copy:
+        content: "{{ running.stdout[0] }}\n"
+        dest: "{{ snap_dir }}/{{ inventory_hostname }}.cfg"
+        mode: "0644"
+      delegate_to: localhost
+
+    - name: Save the state outputs
+      ansible.builtin.copy:
+        dest: "{{ snap_dir }}/{{ inventory_hostname }}.state.txt"
+        mode: "0644"
+        content: |
+          {% for r in state.results %}
+          ===== {{ inventory_hostname }}# {{ r.item }}
+          {{ r.stdout[0] if r.stdout is defined else (r.msg | default('no output')) }}
+
+          {% endfor %}
+      delegate_to: localhost
+
+    - name: Where it went
+      ansible.builtin.debug:
+        msg: "Snapshot saved to {{ snap_dir }}"
+      run_once: true

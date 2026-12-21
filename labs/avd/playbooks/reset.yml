@@ -1,0 +1,138 @@
+---
+# Reset the spines and leaves to a clean switch that keeps ONLY its management access,
+# then save it, so the standing EVE-NG lab is ready for the next lab without consoles.
+# This is the "write erase, but keep management" playbook.
+#
+# How: it reads the live running-config (eAPI JSON), keeps only the blocks that match
+# reset_keep_patterns below (hostname, users, Management interface and its VRF,
+# the management default route, eAPI/gNMI/SSH, DNS, NTP, STP mode), renders them
+# into reports/reset-<run_id>/<host>.cfg, then config-replaces the switch with that
+# file. Everything else (VLANs, routed ports, port-channels, MLAG, BGP, VXLAN, VRFs,
+# ACLs, event-handlers...) is gone. A real "write erase" + reload would also delete
+# the management IP, which is why this playbook does not use it.
+#
+#   ansible-playbook -i inventory.yml playbooks/reset.yml --check --diff -e confirm=RESET   # preview the wipe
+#   ansible-playbook -i inventory.yml playbooks/reset.yml                                   # asks you to type RESET
+#   ansible-playbook -i inventory.yml playbooks/reset.yml -e confirm=RESET --limit leaf1,leaf2
+#   ansible-playbook -i inventory.yml playbooks/reset.yml -e confirm=RESET -e '{"reset_keep_extra": ["^logging ", "^event-handler "]}'
+#   ansible-playbook -i inventory.yml playbooks/reset.yml -e confirm=RESET -e save=false     # running only; a reload brings the lab back
+#
+# Run snapshot.yml first if you might want the current state back.
+
+- name: Pick a run id
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Timestamp for this run
+      ansible.builtin.set_fact:
+        run_id: "{{ lookup('ansible.builtin.pipe', 'date +%Y%m%d-%H%M%S') }}"
+
+- name: Reset spines and leaves to management-only
+  hosts: L5DC_FABRIC
+  gather_facts: false
+  vars_prompt:
+    - name: confirm
+      prompt: "This WIPES everything except management on the targeted switches. Type RESET to continue"
+      private: false
+  vars:
+    save: true
+    reset_dir: "{{ playbook_dir }}/../reports/reset-{{ hostvars['localhost'].run_id }}"
+    # Top-level config lines (regex, matched from the start) that survive the reset.
+    # A match keeps the whole block, for example everything under "interface Management0".
+    reset_keep_patterns:
+      - '^hostname '
+      - '^username '
+      - '^no aaa root'
+      - '^aaa '
+      - '^enable password'
+      - '^service routing protocols model'
+      - '^interface Management'
+      - '^management api '
+      - '^management ssh'
+      - '^ip name-server'
+      - '^dns domain'
+      - '^ip domain lookup'
+      - '^ntp '
+      - '^clock timezone'
+      - '^spanning-tree mode'
+    reset_keep_extra: []
+  tasks:
+    - name: Stop unless confirmed
+      ansible.builtin.assert:
+        that: confirm == 'RESET'
+        fail_msg: "Not confirmed (type RESET in capitals), nothing changed."
+        quiet: true
+      run_once: true
+
+    - name: Read the live running-config as structured JSON
+      arista.eos.eos_command:
+        commands:
+          - command: show running-config
+            output: json
+      register: live
+
+    - name: Work out the management VRF and the blocks to keep
+      ansible.builtin.set_fact:
+        mgmt_vrf: "{{ mgmt_vrf_list | first | default('default') }}"
+        keep_cmds: "{{ live_cmds | dict2items | selectattr('key', 'search', keep_regex) | items2dict }}"
+      vars:
+        live_cmds: "{{ live.stdout[0].cmds }}"
+        mgmt_if: "{{ live_cmds | dict2items | selectattr('key', 'match', 'interface Management') | first | default({}) }}"
+        mgmt_vrf_list: >-
+          {{ ((mgmt_if.value | default(none)) or {}).get('cmds', {}) | dict2items
+             | map(attribute='key') | select('match', 'vrf ') | map('regex_replace', '^vrf\s+', '') | list }}
+        mgmt_vrf_now: "{{ mgmt_vrf_list | first | default('default') }}"
+        vrf_patterns: >-
+          {{ ['^ip route 0\.0\.0\.0/0 ', '^ip route vrf default 0\.0\.0\.0/0 '] if mgmt_vrf_now == 'default'
+             else ['^vrf instance ' ~ mgmt_vrf_now ~ '$', '^ip route vrf ' ~ mgmt_vrf_now ~ ' ', '^ip routing vrf ' ~ mgmt_vrf_now ~ '$'] }}
+        keep_regex: "{{ (reset_keep_patterns + reset_keep_extra + vrf_patterns) | join('|') }}"
+
+    - name: Create the reset folder
+      ansible.builtin.file:
+        path: "{{ reset_dir }}"
+        state: directory
+        mode: "0755"
+      delegate_to: localhost
+      run_once: true
+
+    - name: Render the management-only config (review it in reports/reset-<run_id>/)
+      ansible.builtin.template:
+        src: templates/mgmt-only.cfg.j2
+        dest: "{{ reset_dir }}/{{ inventory_hostname }}.cfg"
+        mode: "0644"
+      delegate_to: localhost
+      check_mode: false
+
+    - name: Lockout guard (management interface, IP and eAPI must survive)
+      ansible.builtin.assert:
+        that:
+          - rendered is search('(?m)^interface Management\\S+')
+          - rendered is search('(?m)^\\s+ip address \\S')
+          - rendered is search('(?m)^management api http-commands')
+        fail_msg: "The management-only config for {{ inventory_hostname }} lost management access. Not pushing. See {{ reset_dir }}"
+        quiet: true
+      vars:
+        rendered: "{{ lookup('ansible.builtin.file', reset_dir ~ '/' ~ inventory_hostname ~ '.cfg') }}"
+
+    - name: Config replace with the management-only config
+      arista.eos.eos_config:
+        src: "{{ reset_dir }}/{{ inventory_hostname }}.cfg"
+        replace: config
+        diff_against: session
+        backup: true
+        backup_options:
+          dir_path: "{{ reset_dir }}/backup"
+          filename: "{{ inventory_hostname }}.cfg"
+      register: wiped
+
+    - name: Check the switch still answers on eAPI
+      arista.eos.eos_command:
+        commands: show hostname
+      changed_when: false
+
+    - name: Save, so a reboot comes back management-only too
+      arista.eos.eos_command:
+        commands: write memory
+      when:
+        - save | bool
+        - not ansible_check_mode
