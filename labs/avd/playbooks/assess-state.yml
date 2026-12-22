@@ -2,7 +2,8 @@
 # Assess the live fabric's STATE against the AVD design. READ-ONLY.
 # Three checks that matter most on a hand-cabled EVE-NG lab:
 #   1. Cabling: every link AVD expects (structured_configs ethernet_interfaces metadata peer /
-#      peer_interface) is seen by LLDP on the right port, to the right neighbor port.
+#      peer_interface) is seen by LLDP on the right port, to the right neighbor port,
+#      and nothing else is heard on that port (a shared EVE-NG segment fails here).
 #   2. BGP: every neighbor in the AVD design (underlay, EVPN overlay, MLAG iBGP, VRFs)
 #      is Established.
 #   3. MLAG (leaves): state active, peer connected, peer-link up.
@@ -103,10 +104,18 @@
             {%- set i = {'name': e.name, 'peer': m.peer, 'peer_interface': m.peer_interface} -%}
             {%- set seen = nbrs | selectattr('port', 'equalto', i.name) | list -%}
             {%- set ok = seen | selectattr('neighborDevice', 'match', i.peer ~ '([.]|$)', true) | selectattr('neighborPort', 'match', i.peer_interface ~ '$', true) | list -%}
-            {%- if ok -%}
+            {#- A designed link is point-to-point: any neighbor beyond the expected one means
+                the hypervisor joined links into one segment (LACP and MLAG then misbehave). -#}
+            {%- set extras = [] -%}
+            {%- for n in seen if n not in ok -%}
+              {%- set _ = extras.append(n.neighborDevice ~ ' ' ~ n.neighborPort) -%}
+            {%- endfor -%}
+            {%- if ok and not extras -%}
               {%- set _ = out.append('PASS cabling ' ~ i.name ~ ' -> ' ~ i.peer ~ ' ' ~ i.peer_interface) -%}
+            {%- elif ok -%}
+              {%- set _ = out.append('FAIL cabling ' ~ i.name ~ ' -> ' ~ i.peer ~ ' ' ~ i.peer_interface ~ ' seen, but this point-to-point link also hears ' ~ extras | join(', ') ~ ' (shared segment? check the EVE-NG links)') -%}
             {%- elif seen -%}
-              {%- set _ = out.append('FAIL cabling ' ~ i.name ~ ' expected ' ~ i.peer ~ ' ' ~ i.peer_interface ~ ', LLDP sees ' ~ seen[0].neighborDevice ~ ' ' ~ seen[0].neighborPort) -%}
+              {%- set _ = out.append('FAIL cabling ' ~ i.name ~ ' expected ' ~ i.peer ~ ' ' ~ i.peer_interface ~ ', LLDP sees ' ~ seen | map(attribute='neighborDevice') | zip(seen | map(attribute='neighborPort')) | map('join', ' ') | join(', ')) -%}
             {%- else -%}
               {%- set _ = out.append('FAIL cabling ' ~ i.name ~ ' expected ' ~ i.peer ~ ' ' ~ i.peer_interface ~ ', no LLDP neighbor') -%}
             {%- endif -%}
