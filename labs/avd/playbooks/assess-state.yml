@@ -14,22 +14,22 @@
 #
 # Output: labs/avd/reports/state-<run_id>/SUMMARY.txt
 
-- name: Pick a run id
-  hosts: localhost
-  gather_facts: false
-  tasks:
-    - name: Timestamp for this run
-      ansible.builtin.set_fact:
-        run_id: "{{ lookup('ansible.builtin.pipe', 'date +%Y%m%d-%H%M%S') }}"
-
 - name: Assess live state against the AVD design
-  hosts: L5DC_FABRIC
+  hosts: "{{ fabric_group | default('L5DC_FABRIC') }}"
   gather_facts: false
   vars:
+    # Folder that holds inventory.yml, intended/, reports/ and snapshots/.
+    # Defaults to the inventory's folder, so it works with the playbooks in playbooks/ or flat beside inventory.yml.
+    avd_dir: "{{ inventory_dir }}"
     checks: cabling,bgp,mlag
-    sc_dir: "{{ playbook_dir }}/../intended/structured_configs"
-    report_dir: "{{ playbook_dir }}/../reports/state-{{ hostvars['localhost'].run_id }}"
+    sc_dir: "{{ avd_dir }}/intended/structured_configs"
+    report_dir: "{{ avd_dir }}/reports/state-{{ run_id }}"
   tasks:
+    - name: One run id for every switch in this run
+      ansible.builtin.set_fact:
+        run_id: "{{ lookup('ansible.builtin.pipe', 'date +%Y%m%d-%H%M%S') }}"
+      run_once: true
+
     - name: Load this switch's AVD structured config
       ansible.builtin.include_vars:
         file: "{{ sc_dir }}/{{ inventory_hostname }}.yml"
@@ -56,7 +56,7 @@
             {%- if m.peer is defined and m.peer_interface is defined -%}
             {%- set i = {'name': e.name, 'peer': m.peer, 'peer_interface': m.peer_interface} -%}
             {%- set seen = nbrs | selectattr('port', 'equalto', i.name) | list -%}
-            {%- set ok = seen | selectattr('neighborDevice', 'match', i.peer ~ '(\\.|$)') | selectattr('neighborPort', 'equalto', i.peer_interface) | list -%}
+            {%- set ok = seen | selectattr('neighborDevice', 'match', i.peer ~ '([.]|$)', true) | selectattr('neighborPort', 'match', i.peer_interface ~ '$', true) | list -%}
             {%- if ok -%}
               {%- set _ = out.append('PASS cabling ' ~ i.name ~ ' -> ' ~ i.peer ~ ' ' ~ i.peer_interface) -%}
             {%- elif seen -%}
@@ -128,7 +128,7 @@
         dest: "{{ report_dir }}/SUMMARY.txt"
         mode: "0644"
         content: |
-          State assessment {{ hostvars['localhost'].run_id }} (checks: {{ checks }})
+          State assessment {{ run_id }} (checks: {{ checks }})
           {% for h in ansible_play_hosts | sort %}
           {% set r = hostvars[h].all_results %}
 

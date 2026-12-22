@@ -19,24 +19,19 @@
 #
 # Run snapshot.yml first if you might want the current state back.
 
-- name: Pick a run id
-  hosts: localhost
-  gather_facts: false
-  tasks:
-    - name: Timestamp for this run
-      ansible.builtin.set_fact:
-        run_id: "{{ lookup('ansible.builtin.pipe', 'date +%Y%m%d-%H%M%S') }}"
-
 - name: Reset spines and leaves to management-only
-  hosts: L5DC_FABRIC
+  hosts: "{{ fabric_group | default('L5DC_FABRIC') }}"
   gather_facts: false
   vars_prompt:
     - name: confirm
       prompt: "This WIPES everything except management on the targeted switches. Type RESET to continue"
       private: false
   vars:
+    # Folder that holds inventory.yml, intended/, reports/ and snapshots/.
+    # Defaults to the inventory's folder, so it works with the playbooks in playbooks/ or flat beside inventory.yml.
+    avd_dir: "{{ inventory_dir }}"
     save: true
-    reset_dir: "{{ playbook_dir }}/../reports/reset-{{ hostvars['localhost'].run_id }}"
+    reset_dir: "{{ avd_dir }}/reports/reset-{{ run_id }}"
     # Top-level config lines (regex, matched from the start) that survive the reset.
     # A match keeps the whole block, for example everything under "interface Management0".
     reset_keep_patterns:
@@ -62,6 +57,11 @@
         that: confirm == 'RESET'
         fail_msg: "Not confirmed (type RESET in capitals), nothing changed."
         quiet: true
+      run_once: true
+
+    - name: One run id for every switch in this run
+      ansible.builtin.set_fact:
+        run_id: "{{ lookup('ansible.builtin.pipe', 'date +%Y%m%d-%H%M%S') }}"
       run_once: true
 
     - name: Read the live running-config as structured JSON

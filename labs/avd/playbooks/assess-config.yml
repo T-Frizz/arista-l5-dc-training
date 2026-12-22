@@ -9,40 +9,42 @@
 # Run from labs/avd on the Ubuntu automation server:
 #   ansible-playbook -i inventory.yml playbooks/assess-config.yml
 #   ansible-playbook -i inventory.yml playbooks/assess-config.yml --limit leaf1,leaf2
-#   ansible-playbook -i inventory.yml playbooks/assess-config.yml -e config_dir=../snapshots/d5-done
+#   ansible-playbook -i inventory.yml playbooks/assess-config.yml -e config_dir=snapshots/d5-done
 #
 # Output: labs/avd/reports/assess-<run_id>/
 #   <host>.running.cfg   the live running-config
 #   <host>.diff          what a config replace would change (- live only, + intended only)
 #   SUMMARY.txt          one line per switch: IN SYNC or DRIFT (+adds / -removes)
 
-- name: Pick a run id
-  hosts: localhost
-  gather_facts: false
-  tasks:
-    - name: Timestamp for this run
-      ansible.builtin.set_fact:
-        run_id: "{{ lookup('ansible.builtin.pipe', 'date +%Y%m%d-%H%M%S') }}"
-
 - name: Assess running config against intended config
-  hosts: L5DC_FABRIC
+  hosts: "{{ fabric_group | default('L5DC_FABRIC') }}"
   gather_facts: false
   vars:
-    config_dir: "{{ playbook_dir }}/../intended/configs"
-    report_dir: "{{ playbook_dir }}/../reports/assess-{{ hostvars['localhost'].run_id }}"
+    # Folder that holds inventory.yml, intended/, reports/ and snapshots/.
+    # Defaults to the inventory's folder, so it works with the playbooks in playbooks/ or flat beside inventory.yml.
+    avd_dir: "{{ inventory_dir }}"
+    # Relative paths are from avd_dir: intended/configs, snapshots/<name>
+    config_dir: intended/configs
+    src_dir: "{{ config_dir if config_dir is abs else avd_dir ~ '/' ~ config_dir }}"
+    report_dir: "{{ avd_dir }}/reports/assess-{{ run_id }}"
   tasks:
+    - name: One run id for every switch in this run
+      ansible.builtin.set_fact:
+        run_id: "{{ lookup('ansible.builtin.pipe', 'date +%Y%m%d-%H%M%S') }}"
+      run_once: true
+
     - name: Find the intended config (<host>.cfg or <host>.cfg.j2)
       ansible.builtin.set_fact:
         src_file: "{{ lookup('ansible.builtin.first_found', candidates, errors='ignore') }}"
       vars:
         candidates:
-          - "{{ config_dir }}/{{ inventory_hostname }}.cfg"
-          - "{{ config_dir }}/{{ inventory_hostname }}.cfg.j2"
+          - "{{ src_dir }}/{{ inventory_hostname }}.cfg"
+          - "{{ src_dir }}/{{ inventory_hostname }}.cfg.j2"
 
     - name: Fail early if there is no intended config for this switch
       ansible.builtin.assert:
         that: src_file | length > 0
-        fail_msg: "No {{ inventory_hostname }}.cfg or .cfg.j2 in {{ config_dir }}"
+        fail_msg: "No {{ inventory_hostname }}.cfg or .cfg.j2 in {{ src_dir }}"
         quiet: true
 
     - name: Reachability and version (eAPI)
@@ -101,8 +103,8 @@
         dest: "{{ report_dir }}/SUMMARY.txt"
         mode: "0644"
         content: |
-          Config assessment {{ hostvars['localhost'].run_id }}
-          Intended source: {{ config_dir }}
+          Config assessment {{ run_id }}
+          Intended source: {{ src_dir }}
           {% for h in ansible_play_hosts | sort %}
           {{ '%-8s' | format(h) }} EOS {{ '%-10s' | format(hostvars[h].eos_version) }} {{ 'IN SYNC' if hostvars[h].drift_add | int + hostvars[h].drift_del | int == 0 else 'DRIFT  +' ~ hostvars[h].drift_add ~ ' / -' ~ hostvars[h].drift_del ~ ' lines  (see ' ~ h ~ '.diff)' }}
           {% endfor %}

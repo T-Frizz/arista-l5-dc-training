@@ -5,14 +5,14 @@
 #
 # The source folder holds one file per switch: <host>.cfg, or a Jinja2 template
 # <host>.cfg.j2 (inventory and group_vars values are available in the template).
-#   default              ../intended/configs        the AVD end state
-#   -e config_dir=...    any folder, for example a snapshot (../snapshots/d5-done),
-#                        the day-0 files (../../topology/startup) or your own stage folder
+#   default              intended/configs           the AVD end state
+#   -e config_dir=...    any folder (relative to the inventory folder), for example a snapshot (snapshots/d5-done),
+#                        the day-0 files (../topology/startup) or your own stage folder
 #
 #   ansible-playbook -i inventory.yml playbooks/replace.yml --check --diff         # dry run, no prompt needed
 #   ansible-playbook -i inventory.yml playbooks/replace.yml                        # asks you to type yes
 #   ansible-playbook -i inventory.yml playbooks/replace.yml -e confirm=yes --limit leaf3,leaf4
-#   ansible-playbook -i inventory.yml playbooks/replace.yml -e config_dir=../snapshots/d5-done -e confirm=yes
+#   ansible-playbook -i inventory.yml playbooks/replace.yml -e config_dir=snapshots/d5-done -e confirm=yes
 #   ansible-playbook -i inventory.yml playbooks/replace.yml -e save=false          # don't write memory
 #
 # Safety: the file must keep a Management interface with an IP address and
@@ -20,26 +20,23 @@
 # only if you know what you are doing. The running-config is backed up to
 # reports/backup-<run_id>/ before the replace.
 
-- name: Pick a run id
-  hosts: localhost
-  gather_facts: false
-  tasks:
-    - name: Timestamp for this run
-      ansible.builtin.set_fact:
-        run_id: "{{ lookup('ansible.builtin.pipe', 'date +%Y%m%d-%H%M%S') }}"
-
 - name: Config replace from a folder of configs or templates
-  hosts: L5DC_FABRIC
+  hosts: "{{ fabric_group | default('L5DC_FABRIC') }}"
   gather_facts: false
   vars_prompt:
     - name: confirm
       prompt: "This REPLACES the running-config of the targeted switches. Type yes to continue (dry runs: add -e confirm=yes)"
       private: false
   vars:
-    config_dir: "{{ playbook_dir }}/../intended/configs"
+    # Folder that holds inventory.yml, intended/, reports/ and snapshots/.
+    # Defaults to the inventory's folder, so it works with the playbooks in playbooks/ or flat beside inventory.yml.
+    avd_dir: "{{ inventory_dir }}"
+    # Relative paths are from avd_dir: intended/configs, snapshots/<name>, ../topology/startup
+    config_dir: intended/configs
+    src_dir: "{{ config_dir if config_dir is abs else avd_dir ~ '/' ~ config_dir }}"
     save: true
     force: false
-    backup_dir: "{{ playbook_dir }}/../reports/backup-{{ hostvars['localhost'].run_id }}"
+    backup_dir: "{{ avd_dir }}/reports/backup-{{ run_id }}"
   tasks:
     - name: Stop unless confirmed
       ansible.builtin.assert:
@@ -48,19 +45,42 @@
         quiet: true
       run_once: true
 
+    - name: One run id for every switch in this run
+      ansible.builtin.set_fact:
+        run_id: "{{ lookup('ansible.builtin.pipe', 'date +%Y%m%d-%H%M%S') }}"
+      run_once: true
+
     - name: Find <host>.cfg or <host>.cfg.j2
       ansible.builtin.set_fact:
         src_file: "{{ lookup('ansible.builtin.first_found', candidates, errors='ignore') }}"
       vars:
         candidates:
-          - "{{ config_dir }}/{{ inventory_hostname }}.cfg"
-          - "{{ config_dir }}/{{ inventory_hostname }}.cfg.j2"
+          - "{{ src_dir }}/{{ inventory_hostname }}.cfg"
+          - "{{ src_dir }}/{{ inventory_hostname }}.cfg.j2"
 
     - name: Fail if there is no file for this switch
       ansible.builtin.assert:
         that: src_file | length > 0
-        fail_msg: "No {{ inventory_hostname }}.cfg or .cfg.j2 in {{ config_dir }}"
+        fail_msg: "No {{ inventory_hostname }}.cfg or .cfg.j2 in {{ src_dir }}"
         quiet: true
+
+    - name: Read the live Management interface VRF
+      arista.eos.eos_command:
+        commands:
+          - command: show running-config
+            output: json
+      register: live
+
+    - name: Compare the Management VRF on the switch with the one in the file
+      ansible.builtin.set_fact:
+        rendered: "{{ lookup('ansible.builtin.template', src_file) }}"
+        live_mgmt_vrf: "{{ ((mgmt_if.value | default(none)) or {}).get('cmds', {}) | dict2items | map(attribute='key') | select('match', 'vrf ') | map('regex_replace', '^vrf +', '') | first | default('default') }}"
+      vars:
+        mgmt_if: "{{ live.stdout[0].cmds | dict2items | selectattr('key', 'match', 'interface Management') | first | default({}) }}"
+
+    - name: Work out the file's Management VRF
+      ansible.builtin.set_fact:
+        file_mgmt_vrf: "{{ (rendered | regex_search('^interface Management\\S+\\n(?:[ ]+.*\\n)*?[ ]+vrf (\\S+)$', '\\1', multiline=True) or ['default']) | first }}"
 
     - name: Lockout guard (management interface, IP and eAPI must be in the file)
       ansible.builtin.assert:
@@ -68,24 +88,70 @@
           - rendered is search('(?m)^interface Management\\S+')
           - rendered is search('(?m)^\\s+ip address \\d')
           - rendered is search('(?m)^management api http-commands')
+          - "file_mgmt_vrf == 'default' or rendered is search('(?m)^management api http-commands\\n(?:[ ]+.*\\n)*?[ ]+vrf ' ~ file_mgmt_vrf ~ '$')"
         fail_msg: >-
-          {{ src_file }} has no Management interface with an IP or no "management api http-commands".
-          Pushing it would cut Ansible off. Fix the file or add -e force=true.
+          {{ src_file }} would cut Ansible off: it needs a Management interface with an IP, and
+          "management api http-commands" with a "vrf {{ file_mgmt_vrf }}" block (the Management VRF in the file).
+          Fix the file or add -e force=true.
         quiet: true
-      vars:
-        rendered: "{{ lookup('ansible.builtin.template', src_file) }}"
       when: not force | bool
 
-    - name: Config replace (EOS session, rollback clean-config, commit)
-      arista.eos.eos_config:
-        src: "{{ src_file }}"
-        replace: config
-        diff_against: session
-        backup: true
-        backup_options:
-          dir_path: "{{ backup_dir }}"
-          filename: "{{ inventory_hostname }}.cfg"
-      register: replaced
+    - name: Warn when the replace moves Management to another VRF
+      ansible.builtin.debug:
+        msg: >-
+          Management moves from VRF {{ live_mgmt_vrf }} to VRF {{ file_mgmt_vrf }}. The eAPI connection will
+          probably drop during the commit. The playbook then reconnects and checks the result before saving.
+      when: live_mgmt_vrf != file_mgmt_vrf
+
+    - name: Config replace, and recover if the commit drops the eAPI connection
+      block:
+        - name: Config replace (EOS session, rollback clean-config, commit)
+          arista.eos.eos_config:
+            src: "{{ src_file }}"
+            replace: config
+            diff_against: session
+            backup: true
+            backup_options:
+              dir_path: "{{ backup_dir }}"
+              filename: "{{ inventory_hostname }}.cfg"
+          register: replaced
+
+      rescue:
+        - name: Note the error (expected when Management or eAPI moves VRF)
+          ansible.builtin.debug:
+            msg: "Replace task failed: {{ ansible_failed_result.msg | default('no message') }}. Reconnecting to check what the switch has now."
+
+        - name: Drop the old eAPI connection
+          ansible.builtin.meta: reset_connection
+
+        - name: Wait for eAPI (HTTPS) to answer again
+          ansible.builtin.wait_for:
+            host: "{{ ansible_host }}"
+            port: 443
+            delay: 5
+            timeout: 120
+          delegate_to: localhost
+
+        - name: Re-run the replace as a dry run; an empty diff means the commit went through
+          arista.eos.eos_config:
+            src: "{{ src_file }}"
+            replace: config
+            diff_against: session
+          check_mode: true
+          diff: true
+          register: recheck
+
+        - name: Fail if the switch does not match the file
+          ansible.builtin.assert:
+            that: not recheck.changed
+            fail_msg: >-
+              The switch does not match {{ src_file }} after the error above, so the commit did not happen
+              (or only partly). Nothing was saved. The backup is in {{ backup_dir }}.
+            quiet: true
+
+        - name: Record that the replace went through
+          ansible.builtin.set_fact:
+            replaced: {changed: true}
 
     - name: Check the switch still answers on eAPI
       arista.eos.eos_command:

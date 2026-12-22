@@ -13,7 +13,30 @@ nothing here touches them.
 | `reset.yml` | Yes | Wipes everything except management (hostname, users, Management IP and VRF, default route, eAPI/gNMI/SSH, DNS, NTP), then saves |
 | `deploy.yml` / `validate.yml` / `build.yml` | | The existing AVD workflow (unchanged) |
 
-Reports go to `labs/avd/reports/` (git-ignored). Snapshots go to `labs/avd/snapshots/`.
+Reports go to `reports/` and snapshots to `snapshots/`, both beside `inventory.yml`
+(`labs/avd/` in this repo). `reports/` is git-ignored.
+
+## Using them in your own AVD project
+
+Two variables make the playbooks fit another project without editing them:
+
+| Variable | Default | Change it when |
+|---|---|---|
+| `fabric_group` | `L5DC_FABRIC` | Your inventory group has another name: `-e fabric_group=ACE_L3_FABRIC` |
+| `avd_dir` | the folder of `inventory.yml` | Your `intended/` folder is somewhere else: `-e avd_dir=/home/me/avd-lab` |
+
+Because `avd_dir` follows the inventory, the playbooks work both in a `playbooks/`
+subfolder (this repo) and flat beside `inventory.yml`. `config_dir` paths are relative to
+`avd_dir`, or absolute. Example for a flat project in `~/avd-lab`:
+
+```bash
+cd ~/avd-lab
+ansible-playbook -i inventory.yml assess-config.yml -e fabric_group=ACE_L3_FABRIC
+ansible-playbook -i inventory.yml replace.yml -e fabric_group=ACE_L3_FABRIC --limit leaf1 --check --diff -e confirm=yes
+```
+
+To skip typing it, put `fabric_group: ACE_L3_FABRIC` in a vars file and add
+`-e @lab-ops.yml`, or change the default in the `hosts:` line of each playbook.
 
 ## One-time setup on the Ubuntu server
 
@@ -42,7 +65,7 @@ Every playbook takes the usual `--limit` (a host, a list, or a group such as
 ```bash
 ansible-playbook -i inventory.yml playbooks/assess-config.yml
 ansible-playbook -i inventory.yml playbooks/assess-config.yml --limit leaf1,leaf2
-ansible-playbook -i inventory.yml playbooks/assess-config.yml -e config_dir=../snapshots/d5-done
+ansible-playbook -i inventory.yml playbooks/assess-config.yml -e config_dir=snapshots/d5-done
 cat reports/assess-*/SUMMARY.txt          # newest run is last
 less reports/assess-<run_id>/leaf1.diff
 ```
@@ -80,13 +103,27 @@ ansible-playbook -i inventory.yml playbooks/replace.yml
 ansible-playbook -i inventory.yml playbooks/replace.yml -e confirm=yes --limit leaf3,leaf4
 
 # go back to a saved snapshot
-ansible-playbook -i inventory.yml playbooks/replace.yml -e config_dir=../snapshots/d5-done -e confirm=yes
+ansible-playbook -i inventory.yml playbooks/replace.yml -e config_dir=snapshots/d5-done -e confirm=yes
 
 # your own stage templates (stages/underlay/leaf1.cfg.j2 and so on)
-ansible-playbook -i inventory.yml playbooks/replace.yml -e config_dir=../stages/underlay -e confirm=yes
+ansible-playbook -i inventory.yml playbooks/replace.yml -e config_dir=stages/underlay -e confirm=yes
 
 # replace but do not write memory
 ansible-playbook -i inventory.yml playbooks/replace.yml -e confirm=yes -e save=false
+```
+
+**Management moving VRF.** If the file puts the Management interface in another VRF than
+the switch uses now (for example the switch has Management1 in the default VRF and the
+AVD build puts it in VRF MGMT), the eAPI connection usually drops while EOS commits. The
+playbook warns before the push, and if the push then fails it reconnects, waits for HTTPS,
+and runs the replace again as a dry run. An empty diff means the commit went through, so
+it continues and saves. Any other diff stops it with nothing saved. Before it pushes, it
+also checks that `management api http-commands` has a `vrf <that VRF>` block, because
+eAPI would not answer in the new VRF otherwise. Do the first one on a single switch:
+
+```bash
+ansible-playbook -i inventory.yml playbooks/replace.yml --limit leaf1 --check --diff -e confirm=yes
+ansible-playbook -i inventory.yml playbooks/replace.yml --limit leaf1 -e confirm=yes
 ```
 
 A `.cfg.j2` file is a Jinja2 template, so it can use inventory and group_vars
@@ -147,7 +184,7 @@ ansible-playbook -i inventory.yml playbooks/validate.yml
 
 ## Good to know
 
-- `replace.yml -e config_dir=../../topology/startup` also returns the switches to day 0,
+- `replace.yml -e config_dir=../topology/startup` also returns the switches to day 0,
   but with the management IPs written in those repo files. Use `reset.yml` when the live
   IPs may differ.
 - A reset drops `ip routing`. The management default route still works for the switch's
