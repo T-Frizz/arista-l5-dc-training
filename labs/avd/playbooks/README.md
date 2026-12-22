@@ -184,6 +184,13 @@ ansible-playbook -i inventory.yml playbooks/validate.yml
 
 ## Good to know
 
+- `assess-state.yml` and `snapshot.yml` send their show commands straight to eAPI
+  (HTTPS POST to `/command-api`, with `ansible_user` / `ansible_password` and the
+  `ansible_httpapi_*` port, SSL and certificate settings from your inventory), one command
+  per call. That way a command EOS refuses, such as `BGP inactive` on a switch with no BGP
+  yet, only shows as a FAIL line or an `ERROR:` entry in the snapshot. It no longer stops
+  the switch. The running-config in a snapshot is saved before any state command runs.
+
 - `replace.yml -e config_dir=../topology/startup` also returns the switches to day 0,
   but with the management IPs written in those repo files. Use `reset.yml` when the live
   IPs may differ.

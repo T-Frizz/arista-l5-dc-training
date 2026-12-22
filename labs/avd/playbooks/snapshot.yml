@@ -13,6 +13,11 @@
   hosts: "{{ fabric_group | default('L5DC_FABRIC') }}"
   gather_facts: false
   vars:
+    # Direct eAPI calls for show commands. EOS answers an error such as "BGP inactive"
+    # inside the JSON reply, so one refused command never stops the run (through
+    # eos_command it arrives as a ConnectionError that stops the switch).
+    eapi_ssl: "{{ ansible_httpapi_use_ssl | default(true) | bool }}"
+    eapi_url: "{{ 'https' if eapi_ssl else 'http' }}://{{ ansible_host }}:{{ ansible_httpapi_port | default(443 if eapi_ssl else 80) }}/command-api"
     # Folder that holds inventory.yml, intended/, reports/ and snapshots/.
     # Defaults to the inventory's folder, so it works with the playbooks in playbooks/ or flat beside inventory.yml.
     avd_dir: "{{ inventory_dir }}"
@@ -23,7 +28,7 @@
       - show lldp neighbors
       - show ip interface brief
       - show mlag
-      - show port-channel summary
+      - show port-channel dense
       - show ip bgp summary vrf all
       - show bgp evpn summary
       - show interfaces vxlan 1
@@ -51,19 +56,38 @@
         commands: show running-config
       register: running
 
-    - name: State outputs (a command that does not apply, such as show mlag on a spine, just prints its error)
-      arista.eos.eos_command:
-        commands: "{{ item }}"
-      loop: "{{ state_commands }}"
-      register: state
-      failed_when: false
-
     - name: Save the running-config (replace.yml can push it back)
       ansible.builtin.copy:
         content: "{{ running.stdout[0] }}\n"
         dest: "{{ snap_dir }}/{{ inventory_hostname }}.cfg"
         mode: "0644"
       delegate_to: localhost
+
+    - name: State outputs, one command at a time
+      # A command EOS refuses ("BGP inactive", no VXLAN interface...) just puts its
+      # error text into the state file; the other commands still run.
+      ansible.builtin.uri:
+        url: "{{ eapi_url }}"
+        method: POST
+        url_username: "{{ ansible_user }}"
+        url_password: "{{ ansible_password | default(ansible_httpapi_password | default(omit)) }}"
+        force_basic_auth: true
+        validate_certs: "{{ ansible_httpapi_validate_certs | default(false) | bool }}"
+        body_format: json
+        body:
+          jsonrpc: "2.0"
+          method: runCmds
+          id: "{{ inventory_hostname }}"
+          params:
+            version: 1
+            format: text
+            cmds: ["{{ item }}"]
+        timeout: 30
+        status_code: [200]
+      failed_when: false
+      delegate_to: localhost
+      loop: "{{ state_commands }}"
+      register: state
 
     - name: Save the state outputs
       ansible.builtin.copy:
@@ -72,7 +96,7 @@
         content: |
           {% for r in state.results %}
           ===== {{ inventory_hostname }}# {{ r.item }}
-          {{ r.stdout[0] if r.stdout is defined else (r.msg | default('no output')) }}
+          {{ r.json.result[0].output if r.json.result is defined else 'ERROR: ' ~ ((r.json.error.data | default([{}]) | map(attribute='errors', default=[]) | flatten | join('; ')) or r.json.error.message | default('eAPI error') if r.json.error is defined else (r.msg | default('no reply from eAPI'))) }}
 
           {% endfor %}
       delegate_to: localhost

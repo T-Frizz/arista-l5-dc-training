@@ -22,6 +22,11 @@
     # Defaults to the inventory's folder, so it works with the playbooks in playbooks/ or flat beside inventory.yml.
     avd_dir: "{{ inventory_dir }}"
     checks: cabling,bgp,mlag
+    # Direct eAPI calls for show commands. EOS answers an error such as "BGP inactive"
+    # inside the JSON reply, so one refused command never stops the run (through
+    # eos_command it arrives as a ConnectionError that stops the switch).
+    eapi_ssl: "{{ ansible_httpapi_use_ssl | default(true) | bool }}"
+    eapi_url: "{{ 'https' if eapi_ssl else 'http' }}://{{ ansible_host }}:{{ ansible_httpapi_port | default(443 if eapi_ssl else 80) }}/command-api"
     sc_dir: "{{ avd_dir }}/intended/structured_configs"
     report_dir: "{{ avd_dir }}/reports/state-{{ run_id }}"
   tasks:
@@ -35,21 +40,62 @@
         file: "{{ sc_dir }}/{{ inventory_hostname }}.yml"
         name: sc
 
-    - name: Collect state over eAPI (JSON)
-      arista.eos.eos_command:
-        commands:
-          - {command: show lldp neighbors, output: json}
-          - {command: show ip bgp summary vrf all, output: json}
-          - {command: show bgp evpn summary, output: json}
-          - {command: show mlag, output: json}
-      register: st
+    - name: Collect state over eAPI, one command at a time
+      # A command that EOS refuses (for example "BGP inactive" on a switch with no
+      # router bgp yet) only makes that check report FAIL with EOS's reason.
+      ansible.builtin.uri:
+        url: "{{ eapi_url }}"
+        method: POST
+        url_username: "{{ ansible_user }}"
+        url_password: "{{ ansible_password | default(ansible_httpapi_password | default(omit)) }}"
+        force_basic_auth: true
+        validate_certs: "{{ ansible_httpapi_validate_certs | default(false) | bool }}"
+        body_format: json
+        body:
+          jsonrpc: "2.0"
+          method: runCmds
+          id: "{{ inventory_hostname }}"
+          params:
+            version: 1
+            format: json
+            cmds: ["{{ item.cmd }}"]
+        timeout: 30
+        status_code: [200]
       failed_when: false
+      delegate_to: localhost
+      loop: "{{ state_cmds | selectattr('check', 'in', checks) | rejectattr('key', 'in', skip_keys) | list }}"
+      loop_control:
+        label: "{{ item.cmd }}"
+      vars:
+        state_cmds:
+          - {key: lldp, check: cabling, cmd: show lldp neighbors}
+          - {key: bgp_ipv4, check: bgp, cmd: show ip bgp summary vrf all}
+          - {key: bgp_evpn, check: bgp, cmd: show bgp evpn summary}
+          - {key: mlag, check: mlag, cmd: show mlag}
+        skip_keys: "{{ [] if sc.mlag_configuration is defined else ['mlag'] }}"
+      register: st_raw
+
+    - name: Index the outputs by check (data, or the error EOS returned)
+      ansible.builtin.set_fact:
+        st: >-
+          {%- set d = {} -%}
+          {%- for r in st_raw.results | default([]) -%}
+            {%- if r.json.result is defined -%}
+              {%- set _ = d.update({r.item.key: {'data': r.json.result[0], 'err': ''}}) -%}
+            {%- else -%}
+              {%- set _ = d.update({r.item.key: {'data': {}, 'err': (r.json.error.data | default([{}]) | map(attribute='errors', default=[]) | flatten | join('; ')) or r.json.error.message | default('eAPI error') if r.json.error is defined else (r.msg | default('no reply from eAPI'))}}) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ d }}
 
     - name: Cabling check (LLDP vs AVD peer / peer_interface)
       ansible.builtin.set_fact:
         cabling_results: >-
           {%- set out = [] -%}
-          {%- set nbrs = (st.stdout[0] | default({})).lldpNeighbors | default([]) -%}
+          {%- if st.lldp.err | default('') -%}
+            {%- set _ = out.append('FAIL cabling could not read LLDP: ' ~ st.lldp.err) -%}
+          {%- endif -%}
+          {%- set nbrs = st.lldp.data.lldpNeighbors | default([]) -%}
           {%- for e in sc.ethernet_interfaces | default([]) -%}
             {#- AVD 5+ keeps peer data under metadata; older releases had it at the top level -#}
             {%- set m = e.metadata | default(e) -%}
@@ -74,7 +120,8 @@
         bgp_results: >-
           {%- set out = [] -%}
           {%- set live = {} -%}
-          {%- for src in [st.stdout[1] | default({}), st.stdout[2] | default({})] -%}
+          {%- set why = [st.bgp_ipv4.err | default(''), st.bgp_evpn.err | default('')] | select | unique | join('; ') -%}
+          {%- for src in [st.bgp_ipv4.data | default({}), st.bgp_evpn.data | default({})] -%}
             {%- for vrf, v in (src.vrfs | default({})).items() -%}
               {%- for ip, p in (v.peers | default({})).items() -%}
                 {%- if live.get(vrf ~ '|' ~ ip) != 'Established' -%}
@@ -94,7 +141,7 @@
             {%- endfor -%}
           {%- endfor -%}
           {%- for vrf, ip, desc in want -%}
-            {%- set state = live.get(vrf ~ '|' ~ ip, 'not seen') -%}
+            {%- set state = live.get(vrf ~ '|' ~ ip, 'not seen' ~ ((' (EOS: ' ~ why ~ ')') if why else '')) -%}
             {%- set _ = out.append(('PASS' if state == 'Established' else 'FAIL') ~ ' bgp vrf ' ~ vrf ~ ' ' ~ ip ~ ' (' ~ desc ~ ') ' ~ state) -%}
           {%- endfor -%}
           {{ out }}
@@ -103,10 +150,11 @@
     - name: MLAG check (leaves)
       ansible.builtin.set_fact:
         mlag_results: >-
-          {%- set m = st.stdout[3] | default({}) -%}
+          {%- set m = st.mlag.data | default({}) -%}
           {%- set ok = m.state | default('') == 'active' and m.negStatus | default('') == 'connected' and m.peerLinkStatus | default('') == 'up' -%}
           {{ [('PASS' if ok else 'FAIL') ~ ' mlag domain ' ~ sc.mlag_configuration.domain_id ~ ': state ' ~ m.state | default('?')
-              ~ ', negotiation ' ~ m.negStatus | default('?') ~ ', peer-link ' ~ m.peerLinkStatus | default('?')] }}
+              ~ ', negotiation ' ~ m.negStatus | default('?') ~ ', peer-link ' ~ m.peerLinkStatus | default('?')
+              ~ ((' (EOS: ' ~ st.mlag.err ~ ')') if st.mlag.err | default('') else '')] }}
       when:
         - "'mlag' in checks"
         - sc.mlag_configuration is defined
